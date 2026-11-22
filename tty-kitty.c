@@ -26,6 +26,11 @@
 #define KITTY_FAILED 4
 #define KITTY_QUERY_TIMEOUT 5
 #define KITTY_VERIFY_TIMEOUT 6
+#define KITTY_VERIFY_UNCHANGED 7
+#define KITTY_RESAMPLE 8
+#define KITTY_CHECK_MODE 9
+#define KITTY_CONFIRM_BASELINE 10
+#define KITTY_NO_EVENT_TYPES 29 /* Keep key encoding, omit repeat/release types. */
 #define KITTY_MAX_SEQUENCE 4096
 #define KITTY_FAILURE_MESSAGE \
     "Ctrl+Tab unavailable; reattach to retry"
@@ -34,8 +39,12 @@ const char *
 tty_kitty_state(struct tty *tty)
 {
 	switch (tty->kitty_state) {
+	case KITTY_CONFIRM_BASELINE:
+	case KITTY_RESAMPLE:
 	case KITTY_QUERY: return ("query");
-	case KITTY_VERIFY: return ("verify");
+	case KITTY_CHECK_MODE:
+	case KITTY_VERIFY:
+	case KITTY_VERIFY_UNCHANGED: return ("verify");
 	case KITTY_READY: return ("ready");
 	case KITTY_FAILED: return ("unsupported-flags");
 	case KITTY_QUERY_TIMEOUT: return ("query-timeout");
@@ -93,6 +102,9 @@ tty_kitty_restore(struct tty *tty)
 	char buf[64];
 
 	if (tty->flags & TTY_KITTY_SET) {
+		/* A duplicate can reach us on either side of restoration. */
+		if (tty->kitty_queries != 0)
+			tty->kitty_resample = 1;
 		xsnprintf(buf, sizeof buf, "\033[=%u;1u", tty->kitty_saved_flags);
 		tty_raw(tty, buf);
 		if (!options_get_number(global_options, "focus-events"))
@@ -108,16 +120,26 @@ tty_kitty_timeout(__unused int fd, __unused short events, void *data)
 	struct tty *tty = data;
 
 	tty_kitty_restore(tty);
-	tty->kitty_state = tty->kitty_state == KITTY_QUERY ?
-	    KITTY_QUERY_TIMEOUT : KITTY_VERIFY_TIMEOUT;
+	if (tty->kitty_state == KITTY_VERIFY_UNCHANGED) {
+		tty->kitty_state = KITTY_FAILED;
+		tty->kitty_queries = 0;
+	} else {
+		tty->kitty_state = (tty->kitty_state == KITTY_QUERY ||
+		    tty->kitty_state == KITTY_RESAMPLE ||
+		    tty->kitty_state == KITTY_CONFIRM_BASELINE) ?
+		    KITTY_QUERY_TIMEOUT : KITTY_VERIFY_TIMEOUT;
+	}
 	tty_kitty_failed(tty);
 }
 
 static void
-tty_kitty_timer(struct tty *tty)
+tty_kitty_request(struct tty *tty, u_int state)
 {
 	struct timeval tv = { .tv_sec = 2 };
 
+	tty->kitty_state = state;
+	tty->kitty_queries = 1;
+	tty->kitty_query_bytes = 0;
 	if (event_initialized(&tty->kitty_timer))
 		evtimer_del(&tty->kitty_timer);
 	evtimer_set(&tty->kitty_timer, tty_kitty_timeout, tty);
@@ -131,6 +153,10 @@ tty_kitty_stop(struct tty *tty)
 		evtimer_del(&tty->kitty_timer);
 	tty_kitty_restore(tty);
 	tty_kitty_clear_message(tty);
+	if (tty->kitty_state == KITTY_VERIFY_UNCHANGED) {
+		/* One untagged verification reply may still follow restoration. */
+		tty->kitty_queries = 0;
+	}
 	tty->kitty_state = 0;
 	tty->kitty_retries = 0;
 	/* Preserve in-flight paste and truncated-sequence framing across stop. */
@@ -146,11 +172,9 @@ tty_kitty_update(struct tty *tty)
 	if (~tty->flags & TTY_STARTED || tty->kitty_state != 0 ||
 	    tty->kitty_queries != 0)
 		return;
-	tty->kitty_state = KITTY_QUERY;
-	tty->kitty_queries = 1;
 	/* This query follows smcup; flags belong to that terminal screen. */
 	tty_puts(tty, "\033[?u");
-	tty_kitty_timer(tty);
+	tty_kitty_request(tty, tty->kitty_resample ? KITTY_RESAMPLE : KITTY_QUERY);
 }
 
 int
@@ -194,8 +218,12 @@ tty_kitty_query(struct tty *tty, const char *buf, size_t len, size_t *size)
 		tty->flags &= ~TTY_KITTY_QUERY_DISCARD;
 		if (buf[i] == 'u') {
 			*size = i + 1;
-			if (tty->kitty_state == KITTY_QUERY ||
-			    tty->kitty_state == KITTY_VERIFY)
+			if ((tty->flags & TTY_KITTY_QUERY_OLD_TAIL) ||
+			    tty->kitty_queries == 0)
+				return (0);
+			if (tty->kitty_state != 0 &&
+			    tty->kitty_state != KITTY_QUERY_TIMEOUT &&
+			    tty->kitty_state != KITTY_VERIFY_TIMEOUT)
 				tty_kitty_timeout(-1, 0, tty);
 			goto drained;
 		}
@@ -205,7 +233,11 @@ tty_kitty_query(struct tty *tty, const char *buf, size_t len, size_t *size)
 			return (0);
 		}
 	}
-	if (tty->kitty_queries == 0 || strncmp(buf, "\033[?", len < 3 ? len : 3))
+	/* A negotiated terminal may repeat a reply after the query is done. */
+	if (tty->kitty_queries == 0 &&
+	    ((~tty->flags & TTY_KITTY_INPUT) || len < 3))
+		return (-1);
+	if (strncmp(buf, "\033[?", len < 3 ? len : 3))
 		return (-1);
 	if (len < 3)
 		return (1);
@@ -214,7 +246,7 @@ tty_kitty_query(struct tty *tty, const char *buf, size_t len, size_t *size)
 			break;
 	}
 	if (i == len && i < 16)
-		return (1);
+		return (tty->kitty_queries != 0 ? 1 : 2);
 	if (i == 3 || i == 16 || buf[i] != 'u')
 		return (-1);
 	p = buf + 3;
@@ -222,19 +254,71 @@ tty_kitty_query(struct tty *tty, const char *buf, size_t len, size_t *size)
 	if (tty_kitty_number(&p, end, &flags) != 0)
 		return (-1);
 	*size = i + 1;
+	/* A report already in the input queue cannot answer a new query. */
+	if (tty->kitty_queries == 0 || len > tty->kitty_query_bytes)
+		return (0);
+	/*
+	 * An abandoned set may still report its old mode. Re-establish the
+	 * saved baseline before allowing another mode change on this tty.
+	 */
+	if (tty->kitty_resample && (tty->kitty_state == KITTY_RESAMPLE ||
+	    tty->kitty_state == KITTY_QUERY) && flags != tty->kitty_saved_flags)
+		return (0);
+	if (tty->kitty_state == KITTY_CONFIRM_BASELINE &&
+	    flags != tty->kitty_saved_flags && flags != tty->kitty_before_set) {
+		tty->kitty_before_set = flags;
+		return (0); /* Wait for corroboration within the original deadline. */
+	}
+	if (tty->kitty_state == KITTY_CHECK_MODE && flags != KITTY_NO_EVENT_TYPES)
+		return (0); /* An initial full report cannot confirm this mode. */
+	if ((tty->kitty_state == KITTY_VERIFY ||
+	    tty->kitty_state == KITTY_VERIFY_UNCHANGED) &&
+	    flags == tty->kitty_before_set) {
+		/* An in-flight copy of the initial report has no request ID. */
+		tty->kitty_state = KITTY_VERIFY_UNCHANGED;
+		return (0); /* Keep the original deadline. */
+	}
 drained:
 	tty->kitty_queries = 0;
 	if (event_initialized(&tty->kitty_timer))
 		evtimer_del(&tty->kitty_timer);
-	if (tty->kitty_state == KITTY_QUERY) {
+	switch (tty->kitty_state) {
+	case KITTY_RESAMPLE:
+		/*
+		 * One reply may predate restoration. Sample again before saving
+		 * or setting any flags, whether the late reply arrived or not.
+		 */
+		tty_raw(tty, "\033[?u");
+		tty_kitty_request(tty, KITTY_QUERY);
+		break;
+	case KITTY_QUERY:
+		/* A recent report can also arrive after a successful cycle. */
+		if ((tty->flags & TTY_KITTY_INPUT) &&
+		    flags != tty->kitty_saved_flags) {
+			tty->kitty_before_set = flags;
+			tty_raw(tty, "\033[?u");
+			tty_kitty_request(tty, KITTY_CONFIRM_BASELINE);
+			break;
+		}
+		/* FALLTHROUGH */
+	case KITTY_CONFIRM_BASELINE:
+		tty->kitty_resample = 0;
 		tty->kitty_saved_flags = flags;
 		tty->flags |= TTY_KITTY_SET|TTY_KITTY_INPUT;
-		tty->kitty_state = KITTY_VERIFY;
-		tty->kitty_queries = 1;
-		/* No queued push/pop: stop cannot race an unsent mode change. */
+		if ((flags & TTY_KITTY_FLAGS) == TTY_KITTY_FLAGS) {
+			/* Distinguish initial full reports from final verification. */
+			tty_raw(tty, "\033[=29;1u\033[?u");
+			tty_kitty_request(tty, KITTY_CHECK_MODE);
+			break;
+		}
+		/* FALLTHROUGH */
+	case KITTY_CHECK_MODE:
+		tty->kitty_before_set = flags;
 		tty_raw(tty, "\033[=31;1u\033[?1004h\033[?u");
-		tty_kitty_timer(tty);
-	} else if (tty->kitty_state == KITTY_VERIFY) {
+		tty_kitty_request(tty, KITTY_VERIFY);
+		break;
+	case KITTY_VERIFY:
+	case KITTY_VERIFY_UNCHANGED:
 		if ((flags & TTY_KITTY_FLAGS) == TTY_KITTY_FLAGS) {
 			tty->kitty_state = KITTY_READY;
 			tty_kitty_clear_message(tty);
@@ -243,18 +327,19 @@ drained:
 			tty->kitty_state = KITTY_FAILED;
 			tty_kitty_failed(tty);
 		}
-	} else if ((tty->kitty_state == KITTY_QUERY_TIMEOUT ||
-	    tty->kitty_state == KITTY_VERIFY_TIMEOUT) && tty->kitty_retries == 0) {
-		/*
-		 * Replies have no request ID. Drain the expired query before issuing
-		 * a fresh one, and never use its old flags to declare readiness.
-		 * The restoration is already on the output stream ahead of retry.
-		 */
+		break;
+	case KITTY_QUERY_TIMEOUT:
+	case KITTY_VERIFY_TIMEOUT:
+		/* Drain the expired reply before one fresh handshake. */
+		if (tty->kitty_retries != 0)
+			break;
 		tty->kitty_retries++;
 		tty->kitty_state = 0;
+		/* FALLTHROUGH */
+	case 0:
 		tty_kitty_update(tty);
-	} else if (tty->kitty_state == 0)
-		tty_kitty_update(tty); /* Drained a reply from before stop. */
+		break;
+	}
 	return (0);
 }
 

@@ -1482,7 +1482,10 @@ struct tty {
 	struct event	 kitty_timer;
 	u_int		 kitty_state;
 	u_int		 kitty_saved_flags;
+	u_int		 kitty_before_set;
 	u_int		 kitty_queries;
+	size_t		 kitty_query_bytes; /* Eligible suffix at the last read. */
+	int		 kitty_resample;
 	u_int		 kitty_retries;
 	int		 kitty_message_pending;
 
@@ -1545,6 +1548,7 @@ struct tty {
 #define TTY_KITTY_DISCARD 0x8000
 #define TTY_KITTY_TIMER 0x10000
 #define TTY_KITTY_QUERY_DISCARD 0x20000
+#define TTY_KITTY_QUERY_OLD_TAIL 0x40000
 #define TTY_ALL_REQUEST_FLAGS \
 	(TTY_HAVEDA|TTY_HAVEDA2|TTY_HAVEXDA)
 	int		 flags;

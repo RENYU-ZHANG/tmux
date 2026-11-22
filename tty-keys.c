@@ -721,6 +721,9 @@ tty_keys_next(struct tty *tty)
 	case 1:
 		kitty_partial = 1;
 		goto partial_key;
+	case 2:
+		kitty_partial = 2;
+		goto partial_key;
 	}
 	switch (tty_kitty_keys(tty, buf, len, &size, kitty_keys, &kitty_count)) {
 	case 0:
@@ -917,9 +920,13 @@ partial_key:
 			    buf[0] == '\033' && buf[1] == '[' &&
 			    ((buf[2] >= '0' && buf[2] <= '9') || buf[2] == ';' ||
 			    buf[2] == '?')) {
-				if (buf[2] == '?')
+				if (buf[2] == '?') {
 					tty->flags |= TTY_KITTY_QUERY_DISCARD;
-				else
+					tty->flags &= ~TTY_KITTY_QUERY_OLD_TAIL;
+					if (tty->kitty_queries == 0 ||
+					    len > tty->kitty_query_bytes)
+						tty->flags |= TTY_KITTY_QUERY_OLD_TAIL;
+				} else
 					tty->flags |= TTY_KITTY_DISCARD;
 				key = KEYC_UNKNOWN;
 				size = len;
