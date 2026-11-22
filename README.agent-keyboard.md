@@ -1,12 +1,21 @@
 # Ctrl-release session switcher
 
-Candidate implementation; not installed or activated.
-
 Handshake replies use the same 250 ms CSI-fragment budget as keyboard events,
 independently of `escape-time`. A timed-out reply cannot confirm readiness after
-the keyboard mode has been restored. Once that reply is fully drained, one fresh
-handshake is allowed per attach/enable cycle, with at most one query outstanding.
-No reply or insufficient flags fail closed without an unbounded retry loop.
+the keyboard mode has been restored. Draining the expired reply permits one
+fresh handshake per attach/enable cycle.
+Input already buffered when a query is sent cannot answer that query. If a
+later verification reply repeats the original, insufficient flags, tmux waits
+for a distinct reply within the same two-second deadline. A terminal that
+keeps reporting only those flags is restored and reports `unsupported-flags`.
+An unanswered query also fails closed. If tmux restores the mode with a
+verification reply still in flight, it corroborates the restored flags with
+read-only queries before setting them again. If another program changed those
+flags in the meantime, reattaching starts a fresh negotiation. After a
+completed cycle, tmux confirms an unexpected starting mode before saving it.
+When all five flags are already enabled on entry, tmux briefly verifies flags
+29 before requesting 31. Typing keeps its key encoding while release reporting
+pauses. A repeated initial full report cannot confirm the intermediate mode.
 Failure is reported without consuming the next key or replacing a prompt,
 overlay or existing message. A warning blocked by existing UI is deferred until
 it closes, shown once, and cancelled if negotiation succeeds or is stopped.

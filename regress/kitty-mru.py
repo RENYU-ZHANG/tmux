@@ -28,13 +28,15 @@ RECEIVER = Path(__file__).with_name("kitty-receiver.py")
 class Peer:
     def __init__(self, fixture, session="a", respond=True, flags=5, supported=31,
                  verify=True, width=100, height=28, reply_delays=None,
-                 reply_splits=None):
+                 reply_splits=None, new_session=False):
         self.fixture = fixture
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
         self.name = os.ttyname(slave)
+        entry = (["new-session", "-s", session, fixture.receiver_command(session)]
+                 if new_session else ["attach-session", "-t", session])
         self.process = subprocess.Popen(
-            fixture.argv("attach-session", "-t", session),
+            fixture.argv(*entry),
             stdin=slave, stdout=slave, stderr=slave, env=fixture.env,
             start_new_session=True,
         )
@@ -117,9 +119,11 @@ class Fixture(unittest.TestCase):
         path = self.root / (session + ".bin")
         return path.read_bytes() if path.exists() else b""
 
+    def receiver_command(self, name):
+        return shlex.join([sys.executable, str(RECEIVER), str(self.root / (name + ".bin"))])
+
     def add_session(self, name):
-        command = shlex.join([sys.executable, str(RECEIVER), str(self.root / (name + ".bin"))])
-        self.cmd("new-session", "-d", "-s", name, command)
+        self.cmd("new-session", "-d", "-s", name, self.receiver_command(name))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="tmux-kitty-regress-")
@@ -170,8 +174,8 @@ class Fixture(unittest.TestCase):
         return dict(row.split(" ", 1) for row in rows)[tty]
 
     def keyboard_state(self, peer):
-        return self.cmd("display-message", "-p", "-c", peer.name,
-                        "#{client_kitty_state}")
+        rows = self.cmd("list-clients", "-F", "#{client_tty} #{client_kitty_state}")
+        return dict(row.split(" ", 1) for row in rows.splitlines()).get(peer.name)
 
     def switch(self, name, peer=None):
         self.cmd("switch-client", "-c", (peer or self.peer).name, "-t", name)
@@ -385,6 +389,176 @@ class Fixture(unittest.TestCase):
         peer2.send(b"x")
         self.wait(lambda: self.log("d") == b"normal\rx")
 
+    def test_queued_initial_reports(self):
+        for session, create in (("d", False), ("direct", True)):
+            with self.subTest(session=session):
+                peer = Peer(self, session, respond=False, flags=0, new_session=create)
+                self.wait(lambda: peer.queries == 1)
+                peer.send(b"\x1b[?0uX\x1b[?0u")
+                self.wait(lambda: peer.queries == 2)
+                peer.send(b"\x1b[?31uY")
+                self.wait(lambda: self.keyboard_state(peer) == "ready")
+                self.wait(lambda: self.log(session) == b"XY")
+                self.assertEqual(self.keyboard_state(self.peer), "ready")
+                self.cmd("detach-client", "-t", peer.name)
+                self.wait(lambda: peer.flags == 0)
+                self.assertEqual(peer.changes, [31, 0])
+
+    def test_queued_full_flags_cannot_verify(self):
+        peer = Peer(self, "d", respond=False, flags=0, supported=11)
+        self.wait(lambda: peer.queries == 1)
+        # A stale full report starts before the verify query and ends after it.
+        peer.send(b"\x1b[?0u\x1b[?3")
+        self.wait(lambda: peer.queries == 2)
+        peer.send(b"1u\x1b[?11uZ")
+        self.wait(lambda: self.keyboard_state(peer) == "unsupported-flags")
+        self.wait(lambda: self.log("d") == b"Z")
+        self.assertEqual(peer.changes, [11, 0])
+
+    def test_delayed_duplicate_initial_flags(self):
+        peer = Peer(self, "d", respond=False, flags=0)
+        self.wait(lambda: peer.queries == 1)
+        peer.send(b"\x1b[?0u")
+        self.wait(lambda: peer.queries == 2)
+        peer.send(b"\x1b[?0uX")
+        self.wait(lambda: self.log("d") == b"X")
+        self.assertEqual(self.keyboard_state(peer), "verify")
+        peer.send(b"\x1b[?31u\x1b[?31uY")
+        self.wait(lambda: self.keyboard_state(peer) == "ready")
+        self.wait(lambda: self.log("d") == b"XY")
+
+    def test_unchanged_insufficient_flags(self):
+        peer = Peer(self, "d", flags=1, supported=1)
+        self.wait(lambda: self.keyboard_state(peer) == "unsupported-flags" and
+                  peer.changes == [1, 1], timeout=3)
+        peer.send(b"\x1b[?31uZ")
+        self.wait(lambda: self.log("d") == b"Z")
+        self.assertEqual(self.keyboard_state(peer), "unsupported-flags")
+        self.assertEqual(peer.queries, 2)
+
+    def test_old_report_tail_after_fragment_timeout(self):
+        self.cmd("set", "-s", "escape-time", "10")
+        peer = Peer(self, "d", respond=False, flags=0)
+        self.wait(lambda: peer.queries == 1)
+        peer.send(b"\x1b[?0u\x1b[?0")
+        self.wait(lambda: peer.queries == 2)
+        peer.pump(.35)
+        peer.send(b"u\x1b[?31uZ")
+        self.wait(lambda: self.keyboard_state(peer) == "ready")
+        self.wait(lambda: self.log("d") == b"Z")
+        self.assertEqual(peer.queries, 2)
+
+    def test_stop_after_unchanged_verification(self):
+        peer = Peer(self, "d", flags=1, supported=1)
+        self.wait(lambda: peer.queries == 2)
+        peer.send(b"X")
+        self.wait(lambda: self.log("d") == b"X")
+        self.cmd("set", "-s", "extended-keys-kitty", "off")
+        self.wait(lambda: peer.changes == [1, 1])
+        peer.send(b"\x1b[?31uY")
+        self.wait(lambda: self.log("d") == b"XY")
+        self.assertEqual(self.keyboard_state(peer), "disabled")
+        peer.supported = 31
+        self.cmd("set", "-s", "extended-keys-kitty", "on")
+        self.wait(lambda: self.keyboard_state(peer) == "ready")
+        self.assertEqual(peer.queries, 5)
+
+    def test_late_verification_after_reenable(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                peer = Peer(self, "d", respond=False, flags=0)
+                self.wait(lambda: peer.queries == 1)
+                peer.send(b"\x1b[?0u")
+                self.wait(lambda: peer.queries == 2)
+                before = self.log("d")
+                peer.send(b"\x1b[?0uX")
+                self.wait(lambda: self.log("d") == before + b"X")
+                if timeout:
+                    self.wait(lambda: self.keyboard_state(peer) == "unsupported-flags",
+                              timeout=3)
+                self.cmd("set", "-s", "extended-keys-kitty", "off")
+                self.wait(lambda: peer.changes == [31, 0])
+                self.cmd("set", "-s", "extended-keys-kitty", "on")
+                self.wait(lambda: peer.queries == 3)
+                peer.send(b"\x1b[?31u")  # From before restoration.
+                peer.pump(.04)
+                self.assertEqual(peer.queries, 3)
+                self.assertEqual(peer.changes, [31, 0])
+                peer.send(b"\x1b[?0u")
+                self.wait(lambda: peer.queries == 4)
+                peer.send(b"\x1b[?0u\x1b[?0u")
+                self.wait(lambda: peer.queries == 5)
+                peer.send(b"\x1b[?31u")
+                self.wait(lambda: self.keyboard_state(peer) == "ready")
+                self.cmd("detach-client", "-t", peer.name)
+                self.wait(lambda: peer.changes == [31, 0, 31, 0])
+
+    def test_duplicate_first_arrives_after_restoration(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                peer = Peer(self, "d", respond=False, flags=0)
+                self.wait(lambda: peer.queries == 1)
+                peer.send(b"\x1b[?0u")
+                self.wait(lambda: peer.queries == 2)
+                if timeout:
+                    self.wait(lambda: self.keyboard_state(peer) == "verify-timeout" and
+                              peer.flags == 0, timeout=3)
+                else:
+                    self.cmd("set", "-s", "extended-keys-kitty", "off")
+                    self.wait(lambda: peer.changes == [31, 0])
+                    self.cmd("set", "-s", "extended-keys-kitty", "on")
+                peer.reply_delays = {3: .3, 4: .4}
+                peer.respond = True
+                peer.send(b"\x1b[?0u")  # Late initial copy drains the expired query.
+                self.wait(lambda: peer.queries == 3)
+                peer.send(b"\x1b[?31u")  # Actual old verification.
+                self.wait(lambda: self.keyboard_state(peer) == "ready")
+                self.cmd("detach-client", "-t", peer.name)
+                self.wait(lambda: peer.changes == [31, 0, 31, 0])
+
+    def test_restored_client_confirms_changed_baseline(self):
+        for external_flags, duplicate in ((0, True), (5, False), (5, True)):
+            with self.subTest(external_flags=external_flags, duplicate=duplicate):
+                peer = Peer(self, "d", flags=0)
+                self.wait(lambda: self.keyboard_state(peer) == "ready")
+                self.cmd("set", "-s", "extended-keys-kitty", "off")
+                self.wait(lambda: peer.flags == 0)
+                peer.flags = external_flags
+                peer.reply_delays = {3: .1, 4: .2}
+                self.cmd("set", "-s", "extended-keys-kitty", "on")
+                self.wait(lambda: peer.queries == 3)
+                if duplicate:
+                    peer.send(b"\x1b[?31u")  # Duplicate of the completed verification.
+                self.wait(lambda: self.keyboard_state(peer) == "ready")
+                self.cmd("detach-client", "-t", peer.name)
+                self.wait(lambda: peer.changes == [31, 0, 31, external_flags])
+
+    def test_full_initial_report_cannot_verify_itself(self):
+        peer = Peer(self, "d", respond=False, flags=31)
+        self.wait(lambda: peer.queries == 1)
+        peer.send(b"\x1b[?31u")
+        self.wait(lambda: peer.queries == 2)
+        peer.send(b"\x1b[?31u\x1b[120;2;88u")
+        self.wait(lambda: self.log("d") == b"X")
+        self.assertEqual(self.keyboard_state(peer), "verify")
+        self.wait(lambda: self.keyboard_state(peer) == "verify-timeout" and
+                  peer.flags == 31, timeout=3)
+        # A responsive peer starting in the same mode takes the full round trip.
+        live = Peer(self, "b", flags=31)
+        self.wait(lambda: self.keyboard_state(live) == "ready")
+        self.assertEqual(live.changes, [29, 31])
+        self.cmd("detach-client", "-t", live.name)
+        self.wait(lambda: live.changes == [29, 31, 31])
+
+    def test_optional_report_prefix_preserves_typing(self):
+        self.cmd("set", "-s", "escape-time", "10")
+        self.cmd("set", "-s", "extended-keys-kitty", "off")
+        self.wait(lambda: self.peer.flags == 5)
+        self.peer.send(b"\x1b[?")
+        self.peer.pump(.4)
+        self.peer.send(b"1uX")
+        self.wait(lambda: self.log() == b"\x1b[?1uX")
+
     def test_missing_flags_restore(self):
         peer2 = Peer(self, "d", supported=11, flags=1)
         self.wait(lambda: peer2.queries == 2 and peer2.flags == 1)
@@ -480,6 +654,8 @@ class Fixture(unittest.TestCase):
         peer = Peer(self, "d", respond=False)
         self.wait(lambda: peer.queries == 1)
         if owner == "prompt":
+            # This fixture dismisses the prompt with a single Escape.
+            self.cmd("set", "-t", "d", "status-keys", "emacs")
             command = ("command-prompt", "-p", "ReviewPrompt", "set -g @answer %%")
         elif owner == "overlay":
             command = ("display-menu", "-T", "ReviewOverlay", "Item", "x", "")

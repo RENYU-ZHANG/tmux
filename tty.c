@@ -182,6 +182,12 @@ tty_read_callback(__unused int fd, __unused short events, void *data)
 	}
 	log_debug("%s: read %d bytes (already %zu)", name, nread, size);
 
+	/* Only the unread suffix received since the query may answer it. */
+	if (tty->kitty_queries != 0) {
+		if (tty->kitty_query_bytes > size)
+			tty->kitty_query_bytes = size;
+		tty->kitty_query_bytes += nread;
+	}
 	while (tty_keys_next(tty))
 		;
 }
