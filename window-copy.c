@@ -4763,9 +4763,11 @@ static void
 window_copy_pipe(struct window_mode_entry *wme, struct session *s,
     const char *cmd)
 {
-	size_t	len;
+	void	*buf;
+	size_t	 len;
 
-	window_copy_pipe_run(wme, s, cmd, &len);
+	buf = window_copy_pipe_run(wme, s, cmd, &len);
+	free(buf);
 }
 
 static void
