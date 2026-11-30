@@ -395,6 +395,12 @@ server_client_attached_lost(struct client *c)
 void
 server_client_set_session(struct client *c, struct session *s)
 {
+	server_client_set_session_focus(c, s, 1);
+}
+
+void
+server_client_set_session_focus(struct client *c, struct session *s, int focus)
+{
 	struct session	*old = c->session;
 
 	session_mru_cancel(c);
@@ -404,7 +410,8 @@ server_client_set_session(struct client *c, struct session *s)
 	else if (s == NULL)
 		c->last_session = NULL;
 	c->session = s;
-	c->flags |= CLIENT_FOCUSED;
+	if (focus)
+		c->flags |= CLIENT_FOCUSED;
 
 	if (old != NULL && old->curw != NULL)
 		window_update_focus(old->curw->window);
@@ -3424,7 +3431,7 @@ server_client_get_pane(struct client *c)
 	if (~c->flags & CLIENT_ACTIVEPANE)
 		return (s->curw->window->active);
 	cw = server_client_get_client_window(c, s->curw->window->id);
-	if (cw == NULL)
+	if (cw == NULL || cw->pane == NULL)
 		return (s->curw->window->active);
 	return (cw->pane);
 }

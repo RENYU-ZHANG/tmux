@@ -1410,6 +1410,17 @@ format_cb_client_name(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Effective pane of the attached format client, independent of the target. */
+static void *
+format_cb_client_active_pane(struct format_tree *ft)
+{
+	struct window_pane	*wp;
+
+	if (ft->c == NULL || (wp = server_client_get_pane(ft->c)) == NULL)
+		return (NULL);
+	return (format_printf("%%%u", wp->id));
+}
+
 /* Callback for client_pid. */
 static void *
 format_cb_client_pid(struct format_tree *ft)
@@ -2798,6 +2809,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "buffer_size", FORMAT_TABLE_STRING,
 	  format_cb_buffer_size
+	},
+	{ "client_active_pane", FORMAT_TABLE_STRING,
+	  format_cb_client_active_pane
 	},
 	{ "client_activity", FORMAT_TABLE_TIME,
 	  format_cb_client_activity
