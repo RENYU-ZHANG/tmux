@@ -25,7 +25,7 @@
 
 static void	screen_redraw_draw_borders(struct screen_redraw_ctx *);
 static void	screen_redraw_draw_panes(struct screen_redraw_ctx *);
-static void	screen_redraw_draw_status(struct screen_redraw_ctx *);
+static int	screen_redraw_draw_status(struct screen_redraw_ctx *);
 static void	screen_redraw_draw_pane(struct screen_redraw_ctx *,
 		    struct window_pane *);
 static void	screen_redraw_set_context(struct client *,
@@ -520,7 +520,7 @@ screen_redraw_update(struct client *c, uint64_t flags)
 	if (!redraw && (~flags & CLIENT_REDRAWSTATUSALWAYS))
 		flags &= ~CLIENT_REDRAWSTATUS;
 
-	if (c->overlay_draw != NULL)
+	if (c->overlay_draw != NULL && c->overlay_check == NULL)
 		flags |= CLIENT_REDRAWOVERLAY;
 
 	if (options_get_number(wo, "pane-border-status") != PANE_STATUS_OFF) {
@@ -598,9 +598,11 @@ screen_redraw_screen(struct client *c)
 	if (ctx.statuslines != 0 &&
 	    (flags & (CLIENT_REDRAWSTATUS|CLIENT_REDRAWSTATUSALWAYS))) {
 		log_debug("%s: redrawing status", c->name);
-		screen_redraw_draw_status(&ctx);
+		if (screen_redraw_draw_status(&ctx))
+			flags |= CLIENT_REDRAWOVERLAY;
 	}
-	if (c->overlay_draw != NULL && (flags & CLIENT_REDRAWOVERLAY)) {
+	if (c->overlay_draw != NULL && (flags &
+	    (CLIENT_REDRAWOVERLAY|CLIENT_REDRAWWINDOW|CLIENT_REDRAWBORDERS))) {
 		log_debug("%s: redrawing overlay", c->name);
 		c->overlay_draw(c, c->overlay_data, &ctx);
 	}
@@ -788,15 +790,17 @@ screen_redraw_draw_panes(struct screen_redraw_ctx *ctx)
 	}
 }
 
-/* Draw the status line. */
-static void
+/* Draw visible status rows and report any partially covered rows drawn. */
+static int
 screen_redraw_draw_status(struct screen_redraw_ctx *ctx)
 {
-	struct client	*c = ctx->c;
-	struct window	*w = c->session->curw->window;
-	struct tty	*tty = &c->tty;
-	struct screen	*s = c->status.active;
-	u_int		 i, y;
+	struct client		*c = ctx->c;
+	struct window		*w = c->session->curw->window;
+	struct tty		*tty = &c->tty;
+	struct screen		*s = c->status.active;
+	struct overlay_ranges	 r;
+	u_int			 i, j, y, visible;
+	int			 intersects = 0;
 
 	log_debug("%s: %s @%u", __func__, c->name, w->id);
 
@@ -805,9 +809,21 @@ screen_redraw_draw_status(struct screen_redraw_ctx *ctx)
 	else
 		y = c->tty.sy - ctx->statuslines;
 	for (i = 0; i < ctx->statuslines; i++) {
+		if (c->overlay_check != NULL) {
+			c->overlay_check(c, c->overlay_data, 0, y + i, tty->sx,
+			    &r);
+			visible = 0;
+			for (j = 0; j < OVERLAY_MAX_RANGES; j++)
+				visible += r.nx[j];
+			if (visible == 0)
+				continue;
+			if (visible != tty->sx)
+				intersects = 1;
+		}
 		tty_draw_line(tty, s, 0, i, UINT_MAX, 0, y + i,
 		    &grid_default_cell, NULL);
 	}
+	return (intersects);
 }
 
 /* Draw one pane. */
