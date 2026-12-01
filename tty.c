@@ -1167,16 +1167,17 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
 		}
 	}
 
-	/*
-	 * Couldn't use an escape sequence, use spaces. Clear only the visible
-	 * bit if there is an overlay.
-	 */
+	/* Clear each visible span without crossing an overlay edge. */
 	tty_check_overlay_range(tty, px, py, nx, &r);
 	for (i = 0; i < OVERLAY_MAX_RANGES; i++) {
 		if (r.nx[i] == 0)
 			continue;
 		tty_cursor(tty, r.px[i], py);
-		tty_repeat_space(tty, r.nx[i]);
+		if (r.nx[i] > 8 && !tty_fake_bce(tty, defaults, bg) &&
+		    tty_term_has(tty->term, TTYC_ECH))
+			tty_putcode_i(tty, TTYC_ECH, r.nx[i]);
+		else
+			tty_repeat_space(tty, r.nx[i]);
 	}
 }
 
@@ -1967,27 +1968,16 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
 	tty_putc(tty, '\n');
 }
 
-void
-tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
+static void
+tty_scrollup_region(struct tty *tty, const struct tty_ctx *ctx, u_int upper,
+    u_int lower)
 {
-	struct client	*c = tty->client;
-	u_int		 i;
-
-	if (ctx->bigger ||
-	    (!tty_full_width(tty, ctx) && !tty_use_margin(tty)) ||
-	    tty_fake_bce(tty, &ctx->defaults, 8) ||
-	    !tty_term_has(tty->term, TTYC_CSR) ||
-	    ctx->sx == 1 ||
-	    ctx->sy == 1 ||
-	    c->overlay_check != NULL) {
-		tty_redraw_region(tty, ctx);
-		return;
-	}
+	u_int	i;
 
 	tty_default_attributes(tty, &ctx->defaults, ctx->palette, ctx->bg,
 	    ctx->s->hyperlinks);
 
-	tty_region_pane(tty, ctx, ctx->orupper, ctx->orlower);
+	tty_region_pane(tty, ctx, upper, lower);
 	tty_margin_pane(tty, ctx);
 
 	if (ctx->num == 1 || !tty_term_has(tty->term, TTYC_INDN)) {
@@ -2004,6 +1994,82 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
 			tty_cursor(tty, 0, tty->cy);
 		tty_putcode_i(tty, TTYC_INDN, ctx->num);
 	}
+}
+
+/*
+ * Scroll whole exposed bands in the terminal. At an overlay edge the new
+ * cells come from outside the band, so paint those rows from the grid, as
+ * well as any partly exposed rows. Fully covered rows need no output.
+ */
+static void
+tty_scrollup_overlay(struct tty *tty, const struct tty_ctx *ctx)
+{
+	struct overlay_ranges	 r;
+	u_int			 y, first, end, visible, i;
+
+	first = ctx->orupper;
+	for (y = first; y <= ctx->orlower + 1; y++) {
+		visible = 0;
+		if (y <= ctx->orlower) {
+			tty_check_overlay_range(tty, 0, ctx->yoff + y, ctx->sx,
+			    &r);
+			for (i = 0; i < OVERLAY_MAX_RANGES; i++)
+				visible += r.nx[i];
+			if (visible == ctx->sx)
+				continue;
+		}
+
+		/* Exposed band [first, y); the last iteration ends it. */
+		if (y - first > ctx->num) {
+			tty_scrollup_region(tty, ctx, first, y - 1);
+			if (y > ctx->orlower)
+				break;
+			first = y - ctx->num;
+		}
+		end = y;
+		if (visible != 0)
+			end++;
+		for (i = first; i < end; i++) {
+			/* These rows need not follow the last one drawn. */
+			tty_region_off(tty);
+			tty_margin_off(tty);
+			tty_cursor(tty, 0, ctx->yoff + i);
+			tty_draw_pane(tty, ctx, i);
+		}
+		first = y + 1;
+	}
+}
+
+void
+tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
+{
+	if (ctx->bigger ||
+	    (!tty_full_width(tty, ctx) && !tty_use_margin(tty)) ||
+	    tty_fake_bce(tty, &ctx->defaults, 8) ||
+	    !tty_term_has(tty->term, TTYC_CSR) ||
+	    ctx->sx == 1 || ctx->sy == 1) {
+		tty_redraw_region(tty, ctx);
+		return;
+	}
+	if (tty->client->overlay_check == NULL) {
+		tty_scrollup_region(tty, ctx, ctx->orupper, ctx->orlower);
+		return;
+	}
+
+	/* Keep coalescing large redraws while a slow client drains. */
+	if ((tty->flags & TTY_BLOCK) ||
+	    (tty_large_region(tty, ctx) &&
+	    EVBUFFER_LENGTH(tty->out) > TTY_BLOCK_STOP(tty)) ||
+	    ctx->xoff != 0 || ctx->sx != tty->sx ||
+	    ctx->yoff >= tty->sy || ctx->orlower >= tty->sy - ctx->yoff ||
+#ifdef ENABLE_SIXEL
+	    !TAILQ_EMPTY(&ctx->s->images) ||
+#endif
+	    ctx->s->sel != NULL || tty_fake_bce(tty, &ctx->defaults, ctx->bg)) {
+		tty_redraw_region(tty, ctx);
+		return;
+	}
+	tty_scrollup_overlay(tty, ctx);
 }
 
 void
