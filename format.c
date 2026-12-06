@@ -4248,6 +4248,9 @@ format_loop_clients(struct format_expand_state *es, const char *fmt)
 	valuelen = 1;
 
 	TAILQ_FOREACH(c, &clients, entry) {
+		/* Identification supplies the name before formats can use it. */
+		if (c->name == NULL)
+			continue;
 		format_log(es, "client loop: %s", c->name);
 		nft = format_create(c, item, 0, ft->flags);
 		format_defaults(nft, c, ft->s, ft->wl, ft->wp);
