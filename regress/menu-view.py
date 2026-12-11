@@ -64,6 +64,16 @@ int main(void) {
             }
             menu_view_select(&v, -1); assert(v.choice == -1);
             menu_view_select(&v, count); assert(v.choice == -1);
+            v.border_arrows = 1;
+            v.top = 0;
+            for (choice = 0; choice < count; choice++) {
+                menu_view_select(&v, choice);
+                assert(v.top <= choice && choice < v.top + v.visible);
+                assert(menu_view_item_rows(&v) == v.visible);
+                assert(menu_view_choice_row(&v, choice) == choice - v.top);
+            }
+            menu_view_scroll(&v, 1, UINT_MAX);
+            assert(v.top + v.visible == v.menu->count);
             menu_view_free(&v); menu_view_free(&v);
         }
     }

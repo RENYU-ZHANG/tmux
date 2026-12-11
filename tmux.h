@@ -1061,7 +1061,7 @@ struct menu_view {
 	struct menu	*menu;
 	struct screen	 s;
 	u_int		 px, py, top, visible;
-	int		 choice;
+	int		 choice, border_arrows;
 };
 
 /*

@@ -30,6 +30,13 @@ menu_view_ensure_visible(struct menu_view *ml)
 
 	if (ml->choice < 0)
 		return;
+	if (ml->border_arrows) {
+		if ((u_int)ml->choice < ml->top)
+			ml->top = ml->choice;
+		else if ((u_int)ml->choice >= ml->top + ml->visible)
+			ml->top = ml->choice - ml->visible + 1;
+		return;
+	}
 	rows = ml->visible;
 	if (ml->visible > 2 && ml->top != 0)
 		rows--;
@@ -60,7 +67,7 @@ int
 menu_view_has_up(struct menu_view *ml)
 {
 	/* With two rows, prefer the down indicator to hiding all content. */
-	return (ml->visible > 2 && ml->top != 0);
+	return (!ml->border_arrows && ml->visible > 2 && ml->top != 0);
 }
 
 int
@@ -68,7 +75,7 @@ menu_view_has_down(struct menu_view *ml)
 {
 	u_int	rows = ml->visible;
 
-	if (ml->visible <= 1)
+	if (ml->border_arrows || ml->visible <= 1)
 		return (0);
 	if (menu_view_has_up(ml))
 		rows--;
@@ -142,7 +149,8 @@ menu_view_scroll(struct menu_view *mv, int direction, u_int amount)
 
 	if (mv->menu->count <= mv->visible)
 		return (0);
-	maximum = mv->menu->count - mv->visible + (mv->visible > 1);
+	maximum = mv->menu->count - mv->visible +
+	    (!mv->border_arrows && mv->visible > 1);
 	if (direction > 0)
 		mv->top += amount < maximum - mv->top ? amount : maximum - mv->top;
 	else
