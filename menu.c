@@ -737,7 +737,7 @@ menu_key_cb(struct client *c, void *data, struct key_event *event)
 				if (ml->choice < MENU_CHOICE_NONE)
 					ml->choice = MENU_CHOICE_NONE;
 				if (menu_scroll(ml,
-				    menu_mouse_wheel_down(event) ? 1 : -1, 3))
+				    menu_mouse_wheel_down(event) ? 1 : -1, 1))
 					menu_redraw(c);
 			}
 			return (0);

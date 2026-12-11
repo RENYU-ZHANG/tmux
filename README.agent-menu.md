@@ -19,7 +19,7 @@ viewport and overlay foundations.
   above and `▼` as its last row only when content is hidden below. Pressing an
   arrow scrolls one row without dismissing the menu; choosing a normal leaf
   keeps the usual dismissal behavior.
-- The mouse wheel scrolls the menu under the pointer by three rows.
+- The mouse wheel scrolls the menu under the pointer by one row per notch.
 - Page Up, Page Down, Home, End, Up, and Down keep the selection visible.
 - `display-menu -L` accepts nested menu data and renders cascading submenus.
 - Right or Enter opens a submenu, Left returns to its parent, and context-menu
