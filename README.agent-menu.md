@@ -23,7 +23,10 @@ viewport and overlay foundations.
 - Page Up, Page Down, Home, End, Up, and Down keep the selection visible.
 - `display-menu -L` accepts nested menu data and renders cascading submenus.
 - Right or Enter opens a submenu, Left returns to its parent, and context-menu
-  pointer motion opens the submenu under the pointer.
+  pointer motion opens the submenu under the pointer. A child opens with an
+  enabled row level with its parent when the visible rows permit it. Crossing
+  the adjoining borders horizontally enters that row, including on a child
+  that opens to the left.
 - Each parent has one visible child branch. Opening a sibling first closes and
   repaints the previous child and all of its descendants.
 - Every visible level contributes to one cumulative occlusion mask. Pane,

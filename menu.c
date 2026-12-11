@@ -38,6 +38,7 @@ struct menu_data {
 	struct cmd_find_state	 fs;
 	struct menu		*root;
 	struct menu_view	 levels[MENU_MAX_LEVELS];
+	struct menu		 child_menus[MENU_MAX_LEVELS];
 	int			 pinned[MENU_MAX_LEVELS];
 	int			 hovered[MENU_MAX_LEVELS];
 	int			 branch[MENU_MAX_LEVELS];
@@ -303,12 +304,56 @@ menu_redraw(struct client *c)
 	c->flags |= CLIENT_REDRAWOVERLAY;
 }
 
+/* Place as many original rows as fit on either side of an enabled item.
+ * Put scroll controls in the border only if inline arrows would occupy the
+ * aligned row. Keep the complete menu and its source indices for actions. */
+static void
+menu_align_child(struct menu_view *child, u_int anchor, u_int height)
+{
+	struct menu	*menu = child->menu;
+	u_int		 i, row, py, before, after, rows, best = 0;
+	u_int		 top = 0, origin = 0;
+
+	for (i = child->top; i < child->top + menu_view_item_rows(child); i++) {
+		if (!menu_item_enabled(menu, i))
+			continue;
+		row = 1 + menu_view_choice_row(child, i);
+		if (row <= anchor && anchor - row <= height - child->visible - 2) {
+			child->py = anchor - row;
+			return;
+		}
+	}
+
+	for (i = 0; i < menu->count; i++) {
+		if (!menu_item_enabled(menu, i))
+			continue;
+		before = i < anchor - 1 ? i : anchor - 1;
+		after = menu->count - 1 - i;
+		if (after > height - 2 - anchor)
+			after = height - 2 - anchor;
+		rows = before + 1 + after;
+		py = anchor - 1 - before;
+		if (rows > best) {
+			best = rows;
+			top = i - before;
+			origin = py;
+		}
+	}
+	if (best != 0) {
+		child->border_arrows = 1;
+		child->top = top;
+		child->py = origin;
+		child->visible = best;
+		screen_resize(&child->s, menu->width + 4, best + 2, 0);
+	}
+}
+
 static int
-menu_open_submenu(struct menu_data *md, struct client *c)
+menu_open_submenu(struct menu_data *md, struct client *c, int mouse_x)
 {
 	struct menu_view	*parent = &md->levels[md->depth], *child;
-	struct menu		*submenu;
-	u_int			 px, py, width, visible;
+	struct menu		*submenu, *shown;
+	u_int			 px, width, anchor, left, right;
 
 	if (!menu_item_enabled(parent->menu, parent->choice))
 		return (0);
@@ -317,24 +362,46 @@ menu_open_submenu(struct menu_data *md, struct client *c)
 		return (0);
 
 	menu_pop(md, c, md->depth);
+	/* Each level borrows its items but can clip labels independently. */
+	shown = &md->child_menus[md->depth];
+	*shown = *submenu;
+	left = parent->px;
+	right = c->tty.sx - (left + parent->menu->width + 4);
 	width = submenu->width + 4;
-	if (parent->px + parent->menu->width + 4 + width <= c->tty.sx)
-		px = parent->px + parent->menu->width + 4;
-	else if (parent->px >= width)
-		px = parent->px - width;
-	else
-		px = c->tty.sx - width;
-	visible = submenu->count;
-	if (visible + 2 > c->tty.sy)
-		visible = c->tty.sy - 2;
-	py = parent->py + 1 +
-	    menu_view_choice_row(parent, parent->choice);
-	if (py + visible + 2 > c->tty.sy)
-		py = c->tty.sy - visible - 2;
-
+	if (right >= width)
+		px = c->tty.sx - right;
+	else if (left >= width)
+		px = left - width;
+	else {
+		/* Retain the originating parent cell when boxes must overlap.
+		 * Clip the child label only when the full box would cover it. */
+		if (mouse_x < 0)
+			mouse_x = left + parent->menu->width + 2;
+		left = mouse_x;
+		right = c->tty.sx - 1 - left;
+		if (left > right) {
+			width = width < left ? width : left;
+			px = 0;
+		} else {
+			width = width < right ? width : right;
+			px = c->tty.sx - width;
+		}
+		if (width < 5) {
+			/* A tiny client can only show one full row target at a time. */
+			width = c->tty.sx;
+			px = 0;
+		}
+		shown->width = width - 4;
+	}
+	/* An accelerator can select a parent below the current viewport. */
+	menu_view_ensure_visible(parent);
+	anchor = parent->py + 1 + menu_view_choice_row(parent, parent->choice);
+	if (anchor > c->tty.sy - 2)
+		anchor = c->tty.sy - 2;
 	child = &md->levels[md->depth + 1];
-	if (menu_level_init(md, child, submenu, 0, px, py, c) != 0)
+	if (menu_level_init(md, child, shown, 0, px, anchor - 1, c) != 0)
 		return (0);
+	menu_align_child(child, anchor, c->tty.sy);
 	md->branch[md->depth] = parent->choice;
 	md->depth++;
 	menu_redraw(c);
@@ -361,6 +428,13 @@ menu_mouse_choice(struct menu_view *ml, u_int x, u_int y)
 {
 	u_int	row, item_rows;
 
+	if (ml->border_arrows && x == ml->px + ml->menu->width + 2) {
+		if (ml->top != 0 && y == ml->py)
+			return (MENU_CHOICE_UP);
+		if (ml->top + ml->visible < ml->menu->count &&
+		    y == ml->py + ml->visible + 1)
+			return (MENU_CHOICE_DOWN);
+	}
 	if (x < ml->px || x >= ml->px + ml->menu->width + 4 ||
 	    y < ml->py + 1 || y >= ml->py + 1 + ml->visible)
 		return (MENU_CHOICE_NONE);
@@ -554,6 +628,27 @@ menu_pointer_clear(struct menu_data *md, struct client *c, int level)
 	menu_redraw(c);
 }
 
+static void
+menu_draw_scroll_borders(struct menu_view *mv, const struct grid_cell *border_gc)
+{
+	struct screen_write_ctx ctx;
+
+	if (!mv->border_arrows)
+		return;
+	screen_write_start(&ctx, &mv->s);
+	if (mv->top != 0) {
+		screen_write_cursormove(&ctx, mv->menu->width + 2, 0, 0);
+		screen_write_putc(&ctx, border_gc, '^');
+	}
+	if (mv->top + mv->visible < mv->menu->count) {
+		screen_write_cursormove(&ctx, mv->menu->width + 2,
+		    mv->visible + 1, 0);
+		screen_write_putc(&ctx, border_gc, 'v');
+	}
+	screen_write_cursormove(&ctx, 0, 0, 0);
+	screen_write_stop(&ctx);
+}
+
 void
 menu_draw_cb(struct client *c, void *data,
     __unused struct screen_redraw_ctx *rctx)
@@ -577,6 +672,7 @@ menu_draw_cb(struct client *c, void *data,
 		menu_view_draw_rows(ml, md->border_lines, &md->style,
 		    &md->border_style, &md->selected_style,
 		    (md->flags & MENU_CONTEXT) ? menu_row_style : NULL, &dd);
+		menu_draw_scroll_borders(ml, &md->border_style);
 
 		for (i = 0; i < screen_size_y(s); i++) {
 			tty_draw_line(tty, s, 0, i, ml->menu->width + 4,
@@ -675,7 +771,7 @@ menu_key_cb(struct client *c, void *data, struct key_event *event)
 				if (choice >= 0 &&
 				    menu_item_enabled(ml->menu, choice) &&
 				    ml->menu->submenus[choice] != NULL) {
-					if (menu_open_submenu(md, c))
+					if (menu_open_submenu(md, c, m->x))
 						md->levels[md->depth].choice = MENU_CHOICE_NONE;
 				}
 				return (0);
@@ -697,7 +793,7 @@ menu_key_cb(struct client *c, void *data, struct key_event *event)
 				if (md->depth <= (u_int)level || md->branch[level] != choice) {
 					menu_pop(md, c, level);
 					ml->choice = choice;
-					if (!menu_open_submenu(md, c))
+					if (!menu_open_submenu(md, c, m->x))
 						return (0);
 					md->levels[md->depth].choice = MENU_CHOICE_NONE;
 				}
@@ -843,7 +939,8 @@ chosen:
 		return (1);
 	}
 	if (menu->submenus[ml->choice] != NULL) {
-		menu_open_submenu(md, c);
+		if (menu_open_submenu(md, c, -1))
+			menu_view_ensure_visible(&md->levels[md->depth]);
 		return (0);
 	}
 	if (md->cb != NULL) {
